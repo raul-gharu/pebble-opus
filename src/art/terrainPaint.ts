@@ -3,12 +3,22 @@ import type { Theme } from '../world/themes';
 import { Px, Ramp } from './px';
 export const CHUNK = 256; const PAD = 44, FULL = CHUNK + PAD * 2;
 export interface Fill { pts: [number, number][]; x0: number; x1: number; y0: number; y1: number }
-let work: CanvasRenderingContext2D | null = null;
+/** Non-zero winding scanline fill, so painting can run on a worker with no canvas. */
+function rasterise(fills: Fill[], X0: number, Y0: number): Uint8Array | null {
+  const m = new Uint8Array(FULL * FULL); let any = false; const rows: { x: number; w: number }[][] = [];
+  for (const f of fills) { if (f.x1 < X0 || f.x0 > X0 + FULL || f.y1 < Y0 || f.y0 > Y0 + FULL) continue; any = true; for (let y = 0; y < FULL; y++) rows[y] = []; const P = f.pts;
+    for (let i = 0, j = P.length - 1; i < P.length; j = i++) { let [ax, ay] = P[j], [bx, by] = P[i]; if (ay === by) continue; const w = ay < by ? 1 : -1; if (w < 0) { [ax, bx] = [bx, ax]; [ay, by] = [by, ay]; } const a = Math.max(0, Math.ceil(ay - Y0 - 0.5)), b = Math.min(FULL - 1, Math.ceil(by - Y0 - 0.5) - 1), k = (bx - ax) / (by - ay); for (let y = a; y <= b; y++) rows[y].push({ x: ax + (y + 0.5 + Y0 - ay) * k - X0, w }); }
+    for (let y = 0; y < FULL; y++) { const r = rows[y]; if (r.length < 2) continue; r.sort((p, q) => p.x - q.x); let w = 0; for (let i = 0; i < r.length - 1; i++) { w += r[i].w; if (w) { const a = Math.max(0, Math.round(r[i].x)), b = Math.min(FULL, Math.round(r[i + 1].x)); if (b > a) m.fill(1, y * FULL + a, y * FULL + b); } } } }
+  return any ? m : null;
+}
+export interface Pool { x0: number; x1: number; y: number; y1: number }
+// Cell centres repeat for hundreds of pixels, so they are kept in a small direct-mapped cache.
+const ca = new Int32Array(4096).fill(1 << 30), cb = new Int32Array(4096), ch = new Float64Array(4096), cx0 = new Float64Array(4096), cy0 = new Float64Array(4096);
 const vor = { d1: 0, d2: 0, id: 0, dx: 0, dy: 0 };
 /** Jittered-grid Voronoi: gives hand-cut looking stones, shards and boulders. */
 function voronoi(x: number, y: number) {
   const xi = Math.floor(x), yi = Math.floor(y); vor.d1 = vor.d2 = 9;
-  for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) { const a = xi + i, b = yi + j, h = hash2(a, b), px = a + 0.15 + h * 0.7, py = b + 0.15 + hash2(b + 77, a) * 0.7, dx = x - px, dy = y - py, d = dx * dx + dy * dy; if (d < vor.d1) { vor.d2 = vor.d1; vor.d1 = d; vor.id = h; vor.dx = dx; vor.dy = dy; } else if (d < vor.d2) vor.d2 = d; }
+  for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) { const a = xi + i, b = yi + j, s = ((b & 63) << 6) | (a & 63); if (ca[s] !== a || cb[s] !== b) { ca[s] = a; cb[s] = b; const h = hash2(a, b); ch[s] = h; cx0[s] = a + 0.15 + h * 0.7; cy0[s] = b + 0.15 + hash2(b + 77, a) * 0.7; } const dx = x - cx0[s], dy = y - cy0[s], d = dx * dx + dy * dy; if (d < vor.d1) { vor.d2 = vor.d1; vor.d1 = d; vor.id = ch[s]; vor.dx = dx; vor.dy = dy; } else if (d < vor.d2) vor.d2 = d; }
   vor.d1 = Math.sqrt(vor.d1); vor.d2 = Math.sqrt(vor.d2);
 }
 /** Returns a shade 0..1 for the rock face at a world pixel, or <0 for a glowing detail. */
@@ -23,19 +33,19 @@ function rock(T: Theme, x: number, y: number): number {
   }
 }
 /** Paints one 256x256 chunk. Returns null when it would be empty. */
-export function paintChunk(T: Theme, cx: number, cy: number, fills: Fill[], cave: ((x: number) => [number, number]) | null): Px | null {
-  if (!work) { const c = document.createElement('canvas'); c.width = c.height = FULL; work = c.getContext('2d', { willReadFrequently: true })!; }
-  const X0 = cx * CHUNK - PAD, Y0 = cy * CHUNK - PAD, g = work; g.clearRect(0, 0, FULL, FULL); g.fillStyle = '#fff'; let any = false;
-  for (const f of fills) { if (f.x1 < X0 || f.x0 > X0 + FULL || f.y1 < Y0 || f.y0 > Y0 + FULL) continue; any = true; g.beginPath(); f.pts.forEach(([x, y], i) => (i ? g.lineTo(x - X0, y - Y0) : g.moveTo(x - X0, y - Y0))); g.fill(); }
-  if (!any && !cave) return null;
-  const src = g.getImageData(0, 0, FULL, FULL).data, N = FULL * FULL, D = new Float32Array(N), U = new Uint8Array(N);
-  for (let i = 0; i < N; i++) D[i] = src[i * 4 + 3] > 127 ? 60 : 0;
+export function paintChunk(T: Theme, cx: number, cy: number, fills: Fill[], cave: ((x: number) => [number, number]) | null, pools: Pool[] = []): Px | null {
+  const X0 = cx * CHUNK - PAD, Y0 = cy * CHUNK - PAD, src = rasterise(fills, X0, Y0); if (!src && !cave) return null;
+  const N = FULL * FULL, D = new Float32Array(N), U = new Uint8Array(N); if (src) for (let i = 0; i < N; i++) D[i] = src[i] ? 60 : 0;
+  const wet = pools.filter((q) => q.x1 > X0 && q.x0 < X0 + FULL && q.y1 > Y0 && q.y < Y0 + FULL);
   for (let y = 1; y < FULL; y++) for (let x = 1; x < FULL - 1; x++) { const i = y * FULL + x; if (D[i]) { D[i] = Math.min(D[i], D[i - 1] + 1, D[i - FULL] + 1, D[i - FULL - 1] + 1.4, D[i - FULL + 1] + 1.4); U[i] = D[i - FULL] ? Math.min(60, U[i - FULL] + 1) : 1; } }
   for (let x = 0; x < FULL; x++) if (D[x]) U[x] = 60; // unknown depth above the padded window
   for (let y = 1; y < FULL; y++) for (let x = 0; x < FULL; x++) { const i = y * FULL + x; if (D[i] && D[i - FULL]) U[i] = Math.min(60, U[i - FULL] + 1); }
   for (let y = FULL - 2; y >= 0; y--) for (let x = FULL - 2; x > 0; x--) { const i = y * FULL + x; if (D[i]) D[i] = Math.min(D[i], D[i + 1] + 1, D[i + FULL] + 1, D[i + FULL + 1] + 1.4, D[i + FULL - 1] + 1.4); }
   const out = new Px(CHUNK, CHUNK); let used = false; const R = T.rock, C = T.cap, rl = R.length, wl = T.wall.length;
   const pick = (r: Ramp, v: number, x: number, y: number, dd = 0.9) => r[clamp(Math.floor(v * r.length + bayer(x, y) * dd), 0, r.length - 1)];
+  // Smooth cave noise is sampled every 4 px and interpolated; jagged roof lines depend on x only.
+  const G = CHUNK / 4 + 1, gn = new Float32Array(cave ? G * G : 0), top = new Float32Array(cave ? CHUNK : 0), lowA = new Float32Array(cave ? CHUNK : 0);
+  if (cave) { for (let j = 0; j < G; j++) for (let i = 0; i < G; i++) { const x = cx * CHUNK + i * 4, y = cy * CHUNK + j * 4; gn[j * G + i] = noise(x / 74, y / 58) * 0.72 + noise(x / 21, y / 19) * 0.28; } for (let i = 0; i < CHUNK; i++) { const x = cx * CHUNK + i, [a, b] = cave(x); top[i] = a + noise(x / 13, 1) * 26 + noise(x / 4, 2) * 6; lowA[i] = b + 4; } }
   for (let py = 0; py < CHUNK; py++) for (let px = 0; px < CHUNK; px++) {
     const i = (py + PAD) * FULL + px + PAD, x = cx * CHUNK + px, y = cy * CHUNK + py, d = D[i]; let c = -1;
     if (d > 0) {
@@ -53,10 +63,9 @@ export function paintChunk(T: Theme, cx: number, cy: number, fills: Fill[], cave
         void rl;
       }
     } else if (cave) {
-      const [a, b] = cave(x);
-      if (y > a + noise(x / 13, 1) * 26 + noise(x / 4, 2) * 6 && y < b + 4) {
-        const n = noise(x / 74, y / 58) * 0.72 + noise(x / 21, y / 19) * 0.28, th = 0.585;
-        if (n < th) { const e = th - n; c = e < 0.012 ? T.edge : e < 0.03 ? mix(T.wall[wl - 1], T.rock[2], 0.5) : pick(T.wall, clamp(rock(T, Math.round(x * 0.9) + 500, Math.round(y * 0.9)), 0, 1), x, y, 0.6); }
+      if (y > top[px] && y < lowA[px]) {
+        const gi = px >> 2, gj = py >> 2, u = (px & 3) / 4, v = (py & 3) / 4, q = gj * G + gi, n = (gn[q] * (1 - u) + gn[q + 1] * u) * (1 - v) + (gn[q + G] * (1 - u) + gn[q + G + 1] * u) * v, th = 0.585;
+        if (n < th) { const e = th - n; c = e < 0.012 ? T.edge : e < 0.03 ? mix(T.wall[wl - 1], T.rock[2], 0.5) : pick(T.wall, clamp(rock(T, Math.round(x * 0.9) + 500, Math.round(y * 0.9)), 0, 1), x, y, 0.6); if (c >= 0) for (const q of wet) if (x >= q.x0 && x < q.x1 && y > q.y && y < q.y1) c = mix(c, T.liq[0], T.liquid === 'lava' ? 1 : 0.55); }
       }
     }
     if (c >= 0) { out.d[py * CHUNK + px] = c; used = true; }

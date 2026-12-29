@@ -1,14 +1,18 @@
 {
-  "name": "pebble",
+  "name": "pebble-the-penguin",
   "version": "1.0.0",
-  "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "dev": "vite",
+    "build": "tsc -p . && vite build",
+    "preview": "vite preview --port 5198",
+    "typecheck": "tsc -p .",
+    "test": "tsx tools/bot.ts fair",
+    "test:bosses": "tsx tools/duel.ts",
+    "test:flow": "node tools/flow.mjs"
   },
-  "keywords": [],
   "author": "",
   "license": "ISC",
-  "description": "",
+  "description": "A momentum-driven run-and-gun platformer starring a very fast penguin.",
   "dependencies": {
     "phaser": "^3.90.0"
   },
@@ -18,5 +22,7 @@
     "tsx": "^4.23.17",
     "typescript": "^7.1.2",
     "vite": "^8.4.5"
-  }
+  },
+  "private": true,
+  "type": "module"
 }
