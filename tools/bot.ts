@@ -1,0 +1,7 @@
+// Plays every act headlessly through the shipping simulation. Usage: npx tsx tools/bot.ts [god|fair] [world-act]
+import { buildLevel } from '../src/world/acts'; import { Sim } from '../src/game/sim'; import { Autoplay } from '../src/game/autoplay';
+const mode = process.argv[2] || 'god', only = process.argv[3]; let bad = 0;
+for (let w = 0; w < 6; w++) for (let a = 0; a < 2; a++) { if (only && only !== `${w + 1}-${a + 1}`) continue; const S = new Sim(buildLevel(w, a)), B = new Autoplay(); S.god = mode === 'god'; let n = 0, nan = false, last = 0, lx = 0, worst = 0, wx = 0, hits = 0; const t0 = Date.now();
+  while (S.mode !== 'win' && n++ < 60 * 900) { S.step(B.pad(S)); for (const f of S.fx) if (f.n === 'godhit' || f.n === 'hurt') hits++; if (!isFinite(S.p.x + S.p.y)) { nan = true; break; } if (S.p.x > lx + 30) { if (n - last > worst) { worst = n - last; wx = lx; } lx = S.p.x; last = n; } }
+  const ok = S.mode === 'win'; if (!ok) bad++; console.log(`${w + 1}-${a + 1} ${ok ? 'CLEAR' : 'FAIL '} t=${(S.time / 60).toFixed(0)}s x=${Math.round(S.p.x)}/${Math.round(S.L.goal)} y=${Math.round(S.p.y)} st=${S.p.st} fish=${S.fish}/${S.fishTotal} pearls=${S.pearls} kills=${S.kills} hits=${hits} deaths=${S.deaths} top=${S.topSpeed.toFixed(1)} rank=${S.rank()} worstStall=${(worst / 60).toFixed(1)}s@${Math.round(wx)}${S.boss ? ' boss=' + S.boss.hp : ''}${nan ? ' NaN' : ''} ${((Date.now() - t0) / n * 1000).toFixed(0)}us/step`); }
+process.exit(bad ? 1 : 0);
